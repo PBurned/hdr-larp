@@ -48,7 +48,7 @@ Where the host keeps the interface in a plane of its own, the title's UI program
 **HDR UI Hook: Loaded** and UI Brightness does nothing. The host's compositor is then steered through its root constants, not replaced:
 
 - larp/LMB `planes.rs`: SM5, up to 8 constants, found by its PQ constants (`matches_larp_planes_ps`).
-- native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
+- native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila up to 0.8.2-rc4), 23 (tequila 0.8.2-rc5+) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
   whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). A new version logs a warning with its size and hash; check the
   constant order in `screen.rs` before adding it.
 

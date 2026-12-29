@@ -374,7 +374,9 @@ struct TequilaScreenEntry {
     uint8_t  word_count; // root constants at b0
 };
 constexpr TequilaScreenEntry kKnownTequilaScreens[] = {
-    {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0, 0.8.1
+    {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0 to 0.8.2-rc3
+    {13860u, 0x47496AB04F1487BDULL, 21u}, // Tequila 0.8.2-rc4
+    {13976u, 0xB01E0C7F93D0F2E6ULL, 23u}, // Tequila 0.8.2-rc5 to 0.8.3-rc2 (the radar's extent appended)
     {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u}, // Darner v2026.12.25.01 to v2026.12.28.01
 };
 constexpr uint64_t kTequilaScreenIsg1Hash = 0xBC2963B832ED7E9FULL; // SV_Position alone
