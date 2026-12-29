@@ -1965,6 +1965,19 @@ def transform_pq_vodka(src: str) -> str:
     return src
 
 
+def transform_pq_darner_native(src: str) -> str:
+    """Use the b0 word order of Darner Native's promoted 76cf2130 output shader."""
+    src = transform_pq_vodka(src)
+    vodka_shift = "    uint cb0_base = (ud[2u + ud[2].z].y & 3u) << 2u;"
+    assert src.count(vodka_shift) == 1, "missing promoted PQ display-buffer shift"
+    return src.replace(
+        vodka_shift,
+        "    // Native b0 word 9 is zero; word 10 packs the raw-view shifts.\n"
+        "    uint cb0_base = (ud[2u + ud[2].y].z & 3u) << 2u;",
+        1,
+    )
+
+
 def transform_ui_vodka(src: str) -> str:
     """Transform HDR UI 886e627b HLSL to Vodka 0.8+ Promoted space1/space2 ABI."""
     src = src.replace(
@@ -2098,6 +2111,7 @@ compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx"
 compiled["kRenoDxPq6c94Uldc"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "uldc"), "6c948c6e56430fb7_renodx_uldc")
 compiled["kRenoDxPq6c94LmbT252"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "lmb_t252"), "6c948c6e56430fb7_renodx_lmbt252")
 compiled["kRenoDxPq6c94Vodka"] = compile_hlsl(transform_pq_vodka(PQ_6C94_HLSL), "6c948c6e56430fb7_renodx_vodka")
+compiled["kRenoDxPq76cfDarnerNative"] = compile_hlsl(transform_pq_darner_native(PQ_6C94_HLSL), "76cf21306691cd0c_renodx_darner_native")
 pc_hlsl, pc_pq_print = transform_pq_lmb_pc(PQ_6C94_HLSL)
 compiled["kRenoDxPq6c94LmbPc"] = compile_hlsl(pc_hlsl, "6c948c6e56430fb7_renodx_lmbpc")
 compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
@@ -2105,7 +2119,7 @@ compiled["kRenoDxUi886eUldc"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "uld
 compiled["kRenoDxUi886eLmbT252"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "lmb_t252"), "886e627be0526323_renodx_lmbt252")
 compiled["kRenoDxUi886eVodka"] = compile_hlsl(transform_ui_vodka(UI_886E_HLSL), "886e627be0526323_renodx_vodka")
 all_syms.extend([
-    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252", "kRenoDxPq6c94Vodka", "kRenoDxPq6c94LmbPc",
+    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252", "kRenoDxPq6c94Vodka", "kRenoDxPq76cfDarnerNative", "kRenoDxPq6c94LmbPc",
     "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252", "kRenoDxUi886eVodka",
 ])
 
