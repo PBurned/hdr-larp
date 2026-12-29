@@ -97,7 +97,8 @@ confirm they agree with the metadata. Check in particular:
 
 - **Samplers.** Classic, Vodka and Tequila use `s0/s1/s2` for point/bilinear/trilinear. LMB's global bank uses `s2/s3/s0`.
 - **Raw buffers.** `B+96`, `A+128`, `A+192` (read at +1520) and PQ `A+0` need a byte offset. Each ABI supplies it differently (`t253`, packed shift
-  bits, a user-data word, a `b5` dword).
+  bits, a user-data word, a `b5` dword). In the promoted PQ program the shifts and an always-zero row offset share `b0` words 9 and 10, in either
+  order (vodka, tequila: shifts first; Darner, Suspect Native: zero first). The replacement accepts both.
 - **Clamps and masks** the host applies to IDs and offsets. Copy them.
 - **Order of heap IDs.** Views used only by the vertex shader can take a slot (LMB 0.9: `B+896`).
 

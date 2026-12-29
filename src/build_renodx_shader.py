@@ -1869,7 +1869,10 @@ def transform_pq_lmb_pc(src: str):
         ("ByteAddressBuffer      vk_cb0  : register(t128, space1);", "#define vk_cb0 pc_ByteAddressBuffer(pc_b5[0].x)"),
         ("Texture2DArray<float4> vk_bn   : register(t0, space2);", "#define vk_bn pc_Texture2DArray(pc_b4[0].x)"),
         ("Texture2D<float4>      vk_src  : register(t1, space2);", "#define vk_src pc_Texture2D(pc_b4[0].y)"),
-        ("uint cb0_base = (ud[2u + ud[2].z].y & 3u) << 2u;", "uint cb0_base = min(pc_b5[0].z, 2147418112u);"),
+        ("    // Words 9 and 10 are the raw-view shifts and a zero added to rows: in that order in vodka and tequila, swapped in\n"
+         "    // Darner and Suspect Native. One of the two is always 0, so this reads either.\n"
+         "    uint4 vk_sh = ud[2u + min(ud[2].y, ud[2].z)];\n"
+         "    uint cb0_base = ((vk_sh.y | vk_sh.z) & 3u) << 2u;", "    uint cb0_base = min(pc_b5[0].z, 2147418112u);"),
     ]:
         assert src.count(old) == 1, f"lmb pc pq anchor: {old!r}"
         src = src.replace(old, new, 1)
@@ -1932,7 +1935,10 @@ def transform_pq_vodka(src: str) -> str:
         "    uint cb0_shift = _t253.Load(min(min(cb0_w, 2097151u) << 2u, 2147483584u));\n"
         "    uint cb0_base = cb0_hi ? (cb0_w << 4u) : cb0_shift;\n"
         "    ByteAddressBuffer cb0 = ResourceDescriptorHeap[cb0_slot];",
-        "    uint cb0_base = (ud[2u + ud[2].z].y & 3u) << 2u;",
+        "    // Words 9 and 10 are the raw-view shifts and a zero added to rows: in that order in vodka and tequila, swapped in\n"
+        "    // Darner and Suspect Native. One of the two is always 0, so this reads either.\n"
+        "    uint4 vk_sh = ud[2u + min(ud[2].y, ud[2].z)];\n"
+        "    uint cb0_base = ((vk_sh.y | vk_sh.z) & 3u) << 2u;",
         1,
     )
     src = src.replace("cb0.Load(", "vk_cb0.Load(")
