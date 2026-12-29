@@ -356,6 +356,10 @@ bool matches_composite_dxbc_signature(const void *code, size_t code_size) {
            matches_ps_dxbc_signature(code, code_size, 12000u, 131072u, kCompDxcIsg1Hash, kCompDxcOsg1Hash);
 }
 
+// Suspect Native 3.1.1's Darner-derived 76cf21306691cd0c translation. It shares
+// Vodka's resource bindings but packs the raw-view shifts into a different word.
+constexpr KnownPqShader kDarnerNativePq{7981u, 0xB95C996EAB85F75EULL};
+
 bool matches_pq_dxbc_signature(const void *code, size_t code_size) {
     return matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqIsg1Hash, kPqOsg1Hash) ||
            matches_ps_dxbc_signature(code, code_size, 7000u, 24000u, kPqDxcIsg1Hash, kPqDxcOsg1Hash) ||
@@ -2493,7 +2497,13 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         uint8_t kind = kShaderComposite;
         uint8_t variant_flags = 0;
 
-        // 1. Check final PQ display output shader (6c948c6e56430fb7)
+        // 1. Check final PQ display output shaders (6c948c6e56430fb7 / 76cf21306691cd0c)
+        const bool darner_native_pq = sz == kDarnerNativePq.size &&
+                                      fnv1a64(shader->code, sz) == kDarnerNativePq.hash;
+        if (darner_native_pq) {
+            matched = true;
+            kind = kShaderPqOutput;
+        }
         bool pq_size_hit = false;
         for (const auto &entry : kKnownPqShaders) {
             if (sz == entry.size) {
@@ -2501,7 +2511,7 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
                 break;
             }
         }
-        if (pq_size_hit) {
+        if (!matched && pq_size_hit) {
             const uint64_t h = fnv1a64(shader->code, sz);
             for (const auto &entry : kKnownPqShaders) {
                 if (sz == entry.size && h == entry.hash) {
@@ -2667,7 +2677,11 @@ bool on_create_pipeline(reshade::api::device *device, reshade::api::pipeline_lay
         }
 
         if (kind == kShaderPqOutput) {
-            if (abi == kAbiLmbPc) {
+            if (darner_native_pq) {
+                shader->code = kRenoDxPq76cfDarnerNative;
+                shader->code_size = sizeof(kRenoDxPq76cfDarnerNative);
+                log_info("Matched Darner Native PQ output 76cf21306691cd0c (native raw-view shifts).");
+            } else if (abi == kAbiLmbPc) {
                 shader->code = kRenoDxPq6c94LmbPc;
                 shader->code_size = sizeof(kRenoDxPq6c94LmbPc);
             } else if (abi == kAbiVodkaPromoted) {
