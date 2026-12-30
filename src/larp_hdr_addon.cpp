@@ -372,12 +372,14 @@ struct TequilaScreenEntry {
     size_t   size;
     uint64_t hash;
     uint8_t  word_count; // root constants at b0
+    bool     reno_ui;    // in Tequila's "RenoDX HDR" the interface's white is `shines`, not `white`
 };
 constexpr TequilaScreenEntry kKnownTequilaScreens[] = {
-    {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0 to 0.8.2-rc3
-    {13860u, 0x47496AB04F1487BDULL, 21u}, // Tequila 0.8.2-rc4
-    {13976u, 0xB01E0C7F93D0F2E6ULL, 23u}, // Tequila 0.8.2-rc5 to 0.8.3-rc2 (the radar's extent appended)
-    {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u}, // Darner v2026.12.25.01 to v2026.12.28.01
+    {13048u, 0xB7084A701A0BDD5DULL, 21u, false}, // Tequila 0.8.0 to 0.8.2-rc3
+    {13860u, 0x47496AB04F1487BDULL, 21u, false}, // Tequila 0.8.2-rc4
+    {13976u, 0xB01E0C7F93D0F2E6ULL, 23u, false}, // Tequila 0.8.2-rc5 to 0.8.3-rc2 (the radar's extent appended)
+    {23060u, 0x428FEA4E63F0C714ULL, 23u, true},  // Tequila 1.0.0 (RenoDX.4; the same constants)
+    {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u, false}, // Darner v2026.12.25.01 to v2026.12.28.01
 };
 constexpr uint64_t kTequilaScreenIsg1Hash = 0xBC2963B832ED7E9FULL; // SV_Position alone
 constexpr uint64_t kTequilaScreenOsg1Hash = 0x55E011B9D35F6FBBULL; // SV_Target float4
@@ -391,13 +393,17 @@ constexpr uint32_t kTqCovered       = 1u;  // there is an interface plane
 constexpr uint32_t kTqUnderIsPlain  = 2u;  // the picture itself is SDR and brought to `white` as well
 constexpr uint32_t kTqOverIsPlain   = 4u;
 constexpr uint32_t kTqInLight       = 32u;
-constexpr uint32_t kTqRenoDx        = 64u; // Tequila's own "RenoDX HDR": `white` is also the paper white of its roll-off
+constexpr uint32_t kTqRenoDx        = 64u; // Tequila's own "RenoDX HDR": `white` is also the paper white of its roll-off (see `reno_ui`)
 
-bool matches_tequila_screen_ps(const void *code, size_t code_size, uint32_t layout_words) {
+// `reno_white_word`: the word with the interface's white in "RenoDX HDR".
+bool matches_tequila_screen_ps(const void *code, size_t code_size, uint32_t layout_words, uint8_t &reno_white_word) {
     if (!matches_ps_dxbc_signature(code, code_size, 6000u, 32768u, kTequilaScreenIsg1Hash, kTequilaScreenOsg1Hash)) return false;
     const uint64_t h = fnv1a64(code, code_size);
     for (const auto &entry : kKnownTequilaScreens) {
-        if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) return true;
+        if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) {
+            reno_white_word = static_cast<uint8_t>(entry.reno_ui ? kTqWordShines : kTqWordWhite);
+            return true;
+        }
     }
     if (!g_tequila_screen_unknown.exchange(true, std::memory_order_relaxed)) {
         log_warn("Host interface compositor looks like Tequila's or Darner's but is an unknown version (size=%zu, hash=0x%016llX, %u constants); UI Brightness will have no effect. This version needs a larp-hdr update.",
@@ -2801,9 +2807,8 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 matches_larp_planes_ps(ps_desc->code, ps_desc->code_size, pw_word, flags_word) &&
                 pw_word < pinfo.word_count && flags_word < pinfo.word_count && pw_word != flags_word;
             const bool is_tequila_screen = !small_block && ps_desc && ps_desc->code &&
-                matches_tequila_screen_ps(ps_desc->code, ps_desc->code_size, pinfo.word_count);
+                matches_tequila_screen_ps(ps_desc->code, ps_desc->code_size, pinfo.word_count, pw_word);
             if (is_tequila_screen) {
-                pw_word = static_cast<uint8_t>(kTqWordWhite);
                 flags_word = static_cast<uint8_t>(kTqWordWhat);
             }
             if (is_larp_planes || is_tequila_screen) {
@@ -2994,6 +2999,7 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         // `white` belongs to the interface alone unless the picture is brought to it too or Tequila grades with it.
         uint32_t word = UINT32_MAX;
         if ((what & kTqInLight) != 0u && count >= kTqWordsWithLight) word = kTqWordShines;
+        else if ((what & kTqOverIsPlain) != 0u && (what & kTqRenoDx) != 0u && st->pw_word == kTqWordShines && count >= kTqWordsWithLight) word = kTqWordShines;
         else if ((what & kTqOverIsPlain) != 0u && (what & (kTqUnderIsPlain | kTqRenoDx)) == 0u) word = kTqWordWhite;
         if (word == UINT32_MAX) return;
 
