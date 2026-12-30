@@ -286,12 +286,13 @@ std::atomic<uint64_t> g_pq_draw_count{0};
 std::atomic<uint64_t> g_ui_draw_count{0};
 std::atomic<uint64_t> g_planes_ui_draw_count{0};
 std::atomic<bool> g_lmb_pc_unknown{false};
-// An interface compositor that looks like Tequila's but whose hash is not known: judged by its constants at each draw
+// An interface compositor that looks like Tequila's or Darner's but whose hash is not known: judged by its constants at each draw
 enum TqFallback : uint8_t {
     kTqFallbackNone      = 0,
     kTqFallbackCandidate = 1, // its pipeline exists, no interface drawn yet
-    kTqFallbackActive    = 2, // the constants are as expected: UI Brightness is applied
-    kTqFallbackRejected  = 3, // they are not (or it has another layout): left alone
+    kTqFallbackTequila   = 2, // the constants are as in Tequila: UI Brightness is applied
+    kTqFallbackDarner    = 3, // the same, as in Darner
+    kTqFallbackRejected  = 4, // they are not (or it has another layout): left alone
 };
 std::atomic<uint8_t> g_tq_fallback{kTqFallbackNone};
 std::atomic<bool> g_tequila_screen_unknown{false};
@@ -401,11 +402,13 @@ constexpr uint32_t kTqWordWhite  = 3u;  // nits of the interface's white (blende
 constexpr uint32_t kTqWordShines = 16u; // the same where the interface is laid over the picture as light (Tequila alone; Darner's tint is here)
 constexpr uint32_t kTqWordOrdinary = 15u; // always 203 in Tequila
 constexpr uint32_t kTqWordsWithLight = 21u;
+constexpr uint32_t kDarnerWords      = 19u;
 constexpr uint32_t kTqCovered       = 1u;  // there is an interface plane
 constexpr uint32_t kTqUnderIsPlain  = 2u;  // the picture itself is SDR and brought to `white` as well
 constexpr uint32_t kTqOverIsPlain   = 4u;
 constexpr uint32_t kTqInLight       = 32u;
 constexpr uint32_t kTqKnownBits     = 255u; // up to LUT_GRADED (1.0.0)
+constexpr uint32_t kDarnerKnownBits = 7u;   // its only ones: the first three
 constexpr uint32_t kTqRenoDx        = 64u; // Tequila's own "RenoDX HDR": `white` is also the paper white of its roll-off; since 1.0.0 the interface's is `shines`
 
 enum class TqMatch { No, Known, Fallback };
@@ -416,8 +419,8 @@ TqMatch match_tequila_screen_ps(const void *code, size_t code_size, uint32_t lay
     for (const auto &entry : kKnownTequilaScreens) {
         if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) return TqMatch::Known;
     }
-    // Tequila has only ever appended constants. Fewer: Darner, or something else, whose words mean other things.
-    const bool usable = layout_words >= kTqWordsWithLight;
+    // Both have only ever appended constants since. Fewer: an older layout, or something else.
+    const bool usable = layout_words >= kDarnerWords;
     g_tq_fallback.store(usable ? kTqFallbackCandidate : kTqFallbackRejected, std::memory_order_relaxed);
     if (!g_tequila_screen_unknown.exchange(true, std::memory_order_relaxed)) {
         log_warn("Host interface compositor looks like Tequila's or Darner's but is an unknown version (size=%zu, hash=0x%016llX, %u constants); %s",
@@ -428,23 +431,41 @@ TqMatch match_tequila_screen_ps(const void *code, size_t code_size, uint32_t lay
     return usable ? TqMatch::Fallback : TqMatch::No;
 }
 
-// Whether the constants of an unknown version still mean what they did from Tequila 0.8.0 to 1.0.0.
-bool tequila_words_as_expected(const uint32_t *words) {
-    const auto within = [words](uint32_t i, float least, float most) { // (false for a NaN)
+// Whose constants those of an unknown version are: as Tequila has had them from 0.8.0 to 1.0.0, or Darner since v2026.12.25.01.
+// kTqFallbackRejected: neither's.
+TqFallback recognize_tequila_words(const uint32_t *words, uint32_t count) {
+    const auto value = [words](uint32_t i) {
         float v = 0.0f;
         std::memcpy(&v, &words[i], sizeof(v));
+        return v;
+    };
+    const auto within = [&value](uint32_t i, float least, float most) { // (false for a NaN)
+        const float v = value(i);
         return v >= least && v <= most;
     };
+    const auto nits_or_none = [&within](uint32_t i) { return within(i, 0.0f, 0.0f) || within(i, 40.0f, 2000.0f); };
+
+    // Both alike
+    if (count < kDarnerWords) return kTqFallbackRejected;
+    if (!within(4u, 1.0f, 32768.0f) || !within(5u, 1.0f, 32768.0f)) return kTqFallbackRejected; // the picture's size
+    if (!within(6u, 0.001f, 1000.0f)) return kTqFallbackRejected; // what its light is multiplied by
+    if (!within(7u, 0.01f, 1.0f)) return kTqFallbackRejected;     // how much of the width the interface takes
+    if (!nits_or_none(kTqWordWhite)) return kTqFallbackRejected;
+
     const uint32_t what = words[kTqWordWhat];
-    if ((what & ~kTqKnownBits) != 0u) return false;
-    if (!within(kTqWordOrdinary, 203.0f, 203.0f)) return false; // fixed in Tequila's source
-    if (!within(4u, 1.0f, 32768.0f) || !within(5u, 1.0f, 32768.0f)) return false; // the picture's size
-    if (!within(6u, 0.001f, 1000.0f)) return false;             // what its light is multiplied by
-    if (!within(7u, 0.01f, 1.0f)) return false;                 // how much of the width the interface takes
-    if (!within(20u, 1.0f, 10000.0f)) return false;             // the screen's peak
-    if (!within(kTqWordWhite, 0.0f, 0.0f) && !within(kTqWordWhite, 40.0f, 2000.0f)) return false;
-    if (!within(kTqWordShines, 0.0f, 0.0f) && !within(kTqWordShines, 40.0f, 2000.0f)) return false;
-    return (what & kTqInLight) == 0u || within(kTqWordShines, 40.0f, 2000.0f);
+    if (count >= kTqWordsWithLight && within(kTqWordOrdinary, 203.0f, 203.0f)) { // fixed in Tequila's source
+        if ((what & ~kTqKnownBits) != 0u || !within(20u, 1.0f, 10000.0f) || !nits_or_none(kTqWordShines)) return kTqFallbackRejected; // (20: the screen's peak)
+        if ((what & kTqInLight) != 0u && !within(kTqWordShines, 40.0f, 2000.0f)) return kTqFallbackRejected;
+        return kTqFallbackTequila;
+    }
+    // Darner: that word is nought, and its tint leaves the luminance of grey as it is (by BT.2020's weights on a screen in HDR).
+    if (words[kTqWordOrdinary] != 0u || (what & ~kDarnerKnownBits) != 0u) return kTqFallbackRejected;
+    for (uint32_t i = 16u; i <= 18u; ++i) {
+        if (!within(i, 0.1f, 10.0f)) return kTqFallbackRejected;
+    }
+    const float grey = 0.2627f * value(16u) + 0.6780f * value(17u) + 0.0593f * value(18u);
+    if (value(kTqWordWhite) > 0.0f && std::fabs(grey - 1.0f) > 0.001f) return kTqFallbackRejected;
+    return kTqFallbackDarner;
 }
 
 // Match larp's host 2-plane UI compositor pixel shader (SM 5.x SHEX/SHDR with ST.2084 PQ + BT.709->BT.2020 constants)
@@ -2882,7 +2903,7 @@ void on_init_pipeline(reshade::api::device *device, reshade::api::pipeline_layou
                 }
                 if (stored) {
                     log_info("Hooked host %s compositor PSO (handle=0x%llX, root_param=%u, pw_word=%u, flags_word=%u)",
-                             tq == TqMatch::Fallback ? "Tequila interface (unknown version, fallback)" : is_tequila_screen ? "Tequila/Darner interface" : (blend_on ? "2-plane HDR UI" : "base-plane HDR"),
+                             tq == TqMatch::Fallback ? "Tequila/Darner interface (unknown version, fallback)" : is_tequila_screen ? "Tequila/Darner interface" : (blend_on ? "2-plane HDR UI" : "base-plane HDR"),
                              static_cast<unsigned long long>(pipeline.handle),
                              pinfo.param_index, static_cast<unsigned>(pw_word), static_cast<unsigned>(flags_word));
                 }
@@ -3030,12 +3051,14 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         if (!g_hdr_applied.load(std::memory_order_relaxed) || !g_last_sc_is_pq.load(std::memory_order_relaxed)) return;
 
         const auto *words = static_cast<const uint32_t *>(values);
+        TqFallback whose = kTqFallbackNone;
         if (st->is_fallback) {
-            if (count < kTqWordsWithLight) return;
-            if (!tequila_words_as_expected(words)) {
+            if (count < kDarnerWords) return;
+            whose = recognize_tequila_words(words, count);
+            if (whose == kTqFallbackRejected) {
                 g_tq_fallback.store(kTqFallbackRejected, std::memory_order_relaxed);
                 if (!g_tq_fallback_rejected_logged.exchange(true, std::memory_order_relaxed)) {
-                    log_warn("Fallback for the unknown Tequila interface compositor: its constants are not as expected (flags=0x%X); UI Brightness is not applied. This version needs a larp-hdr update.",
+                    log_warn("Fallback for the unknown Tequila/Darner interface compositor: its constants are not as expected (flags=0x%X); UI Brightness is not applied. This version needs a larp-hdr update.",
                              words[kTqWordWhat]);
                 }
                 return;
@@ -3054,9 +3077,10 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         if (word == UINT32_MAX) return;
 
         if (st->is_fallback) {
-            g_tq_fallback.store(kTqFallbackActive, std::memory_order_relaxed);
+            g_tq_fallback.store(whose, std::memory_order_relaxed);
             if (!g_tq_fallback_active_logged.exchange(true, std::memory_order_relaxed)) {
-                log_info("Fallback for the unknown Tequila interface compositor is active: its constants are as expected, UI Brightness is applied.");
+                log_info("Fallback for the unknown Tequila/Darner interface compositor is active: its constants are as expected from %s, UI Brightness is applied.",
+                         whose == kTqFallbackDarner ? "Darner" : "Tequila");
             }
         }
         g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
@@ -3332,7 +3356,7 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
     if (planes_ui_draws > 0 && tq_fallback != kTqFallbackRejected) {
         ImGui::TextColored(ImVec4(0.30f, 0.95f, 0.45f, 1.0f),
                            "HDR UI Hook (2-Plane Compositor): ACTIVE%s (%u PSO, %llu draws)",
-                           tq_fallback == kTqFallbackActive ? " [Fallback]" : "",
+                           tq_fallback == kTqFallbackTequila ? " [Fallback: Tequila]" : tq_fallback == kTqFallbackDarner ? " [Fallback: Darner]" : "",
                            planes_ui_psos, static_cast<unsigned long long>(planes_ui_draws));
     }
     if (ui_draws > 0) {
@@ -3348,8 +3372,9 @@ void draw_renodx_overlay(reshade::api::effect_runtime *) {
         ImGui::PushStyleColor(ImGuiCol_Text, rejected ? ImVec4(1.00f, 0.55f, 0.35f, 1.0f) : ImVec4(0.95f, 0.85f, 0.30f, 1.0f));
         ImGui::TextWrapped("%s",
             rejected ? "Unknown Tequila/Darner version: the fallback could not be used, so UI Brightness has no effect on its HUD and menus. Check for a larp-hdr update."
-            : tq_fallback == kTqFallbackActive ? "Unknown Tequila version: using the UI Brightness fallback. If the HUD's brightness looks wrong, check for a larp-hdr update."
-            : "Unknown Tequila version: the UI Brightness fallback is waiting for the HUD or a menu.");
+            : tq_fallback == kTqFallbackDarner ? "Unknown Darner version: using the UI Brightness fallback. If the HUD's brightness looks wrong, check for a larp-hdr update."
+            : tq_fallback == kTqFallbackTequila ? "Unknown Tequila version: using the UI Brightness fallback. If the HUD's brightness looks wrong, check for a larp-hdr update."
+            : "Unknown Tequila/Darner version: the UI Brightness fallback is waiting for the HUD or a menu.");
         ImGui::PopStyleColor();
     }
 

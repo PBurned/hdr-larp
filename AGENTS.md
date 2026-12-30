@@ -51,9 +51,10 @@ Where the host keeps the interface in a plane of its own, the title's UI program
 - native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila up to 0.8.2-rc4), 23 (tequila 0.8.2-rc5 to 1.0.0) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
   whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). From tequila 1.0.0 on, its RenoDX HDR (bit 64) uses `shines` for the interface too; before that it left the word at 0. A new version logs a warning with its size and hash; check the
   constant order in `screen.rs` before adding it.
-  An unknown hash with 21 or more constants uses a fallback: each draw's constants are checked (`tequila_words_as_expected`: word 15 is always 203,
-  no unknown flags, plausible sizes and nits) and UI Brightness is applied only if they pass. The overlay shows `[Fallback]` and a note, or that it was
-  rejected. A new flag in `what` needs `kTqKnownBits` extended. Still add the new hash once the version is checked. Darner has no fallback.
+  An unknown hash with 19 or more constants uses a fallback: `recognize_tequila_words` checks each draw's constants and UI Brightness is applied only if
+  they pass. Tequila (21 or more) is known by word 15, always 203; Darner by word 15 at 0 and a tint (words 16 to 18) that keeps grey's BT.2020 luminance.
+  Both need plausible sizes and nits and no unknown flags. The overlay shows `[Fallback: Tequila]` or `[Fallback: Darner]` and a note, or that it was
+  rejected. A new flag in `what` needs `kTqKnownBits` or `kDarnerKnownBits` extended. Still add the new hash once the version is checked.
 
 ## Process
 
