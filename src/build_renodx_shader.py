@@ -2046,6 +2046,149 @@ def transform_ui_vodka(src: str) -> str:
     return src
 
 
+# CNF 2 ABI (native root signature, everything in space100). Pixel constants are root CBVs: b10 = table B+1344, b8 = B+1280,
+# b9 = B+1312, b15 = A+192, b16 = A+128 (its first dword is the value itself). Views come from the descriptor heap by ID: row
+# (table offset / 32) of b2 for table B, and of b1 for the composites' A+672. In PQ and UI, b2 holds table A.
+# A raw view's row is ID, stride in bits 8..23 (0 means 1), byte offset, element count (0xFFFFFFFF = unbounded); CNF returns
+# 0 for reads past the end. Samplers are fixed slots of the sampler heap. Verified against all 14 programs in CNF's shaders.bin.
+# The root signature is already 64 DWORDs, so the add-on's constants replace b13, which none of these programs reads.
+CNF_RENODX_CBUFFER = ("cbuffer RenoDXConfig : register(b13, space50)", "cbuffer RenoDXConfig : register(b13, space100)")
+CNF_KINDS = {**LMB_PC_KINDS, "CBuffer": 13, "SamplerState": 14}
+CNF_SAMPLERS = {"_12": 130, "_13": 135, "_14": 142}
+CNF_HELPERS = LMB_PC_HELPERS.replace("pc_", "cnf_").replace("min(id, 999999u)", "id") + (
+    "SamplerState cnf_sampler(uint id) { return SamplerDescriptorHeap[id]; }\n"
+    "struct CnfRaw\n{\n    uint4 row;\n    uint Load(uint off)\n    {\n"
+    "        uint stride = (row.y >> 8u) & 0xFFFFu;\n"
+    "        if (row.w != 0xFFFFFFFFu && off >= ((stride == 0u) ? 1u : stride) * row.w) return 0u;\n"
+    "        return cnf_ByteAddressBuffer(row.x).Load(row.z + off);\n    }\n};\n"
+    "CnfRaw cnf_raw(uint4 row) { CnfRaw r; r.row = row; return r; }\n"
+)
+# CNF sharpens the scene colour in PS_Composite itself (b10 row 85 holds the strength, 0 = off). Kept as CNF has it.
+CNF_SHARPEN = """
+float cnf_luma(float3 c) { return dot(c, float3(0.2125000059604644775390625f, 0.715399980545043945312500f, 0.07209999859333038330078125f)); }
+float cnf_sharpen_tap(float2 uv, float exposure)
+{
+    float v = max(0.0f, cnf_luma(vk_b1216.SampleLevel(_12, uv, 0.0f).xyz)) * exposure;
+    return sqrt(v / (v + 1.0f));
+}
+float3 cnf_sharpen(float3 c, float2 uv, float view_exposure)
+{
+    float strength = asfloat(vk_cb4[85].x);
+    if (!(strength > 0.0f)) return c;
+    float exposure = asfloat(cnf_a128[0].x) * view_exposure;
+    float y = max(9.99999993922529029077850282192E-9f, exposure * cnf_luma(c));
+    float e = sqrt(y / (y + 1.0f));
+    if (!(e < 0.980000019073486328125f)) return c;
+    float k = saturate((0.980000019073486328125f - e) * 8.0f) * strength;
+    float2 texel = asfloat(vk_cb2659[4].xy);
+    float4 taps = float4(cnf_sharpen_tap(float2(uv.x - texel.x, uv.y), exposure), cnf_sharpen_tap(float2(uv.x + texel.x, uv.y), exposure),
+                         cnf_sharpen_tap(float2(uv.x, uv.y - texel.y), exposure), cnf_sharpen_tap(float2(uv.x, uv.y + texel.y), exposure));
+    float lo = min(e, min(min(taps.x, taps.y), min(taps.z, taps.w)));
+    float hi = max(e, max(max(taps.x, taps.y), max(taps.z, taps.w)));
+    float range = k * 0.100000001490116119384765625f * (hi - lo);
+    float v = e + (e - dot(taps, 0.25f)) * k;
+    v = min(max(v, max(e * 0.5f, lo - range)), hi + range);
+    v = clamp(v, 0.0f, 0.980000019073486328125f);
+    float t = v * v;
+    return c * (t / ((1.0f - t) * y));
+}
+"""
+
+
+def cnf_replace(src: str, pairs) -> str:
+    for old, new in pairs:
+        assert src.count(old) == 1, f"cnf anchor: {old!r}"
+        src = src.replace(old, new, 1)
+    return src
+
+
+def cnf_cbvs(regs):
+    return [(0x52, r, CNF_KINDS["CBuffer"]) for r in regs]
+
+
+def transform_composite_cnf(src: str, has_dm: bool, has_nmb: bool, has_mlut: bool, has_noise: bool):
+    """Classic PS_Composite HLSL -> CNF 2 ABI. Returns (hlsl, layout fingerprint)."""
+    src = transform_composite_vodka(src, has_dm, has_nmb, has_mlut, has_noise, has_vignette_lut=True)
+    uv = "rdx_dm_uv" if has_dm else "float2(TEXCOORD.x, TEXCOORD.y)"
+    scene = f"    float4 _760 = vk_b1216.Sample(_13, {uv});\n"
+    src = cnf_replace(src, [
+        ("cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n",
+         "cbuffer CnfTableA : register(b1, space100) { uint4 cnf_a[4096]; };\n"
+         "cbuffer CnfTableB : register(b2, space100) { uint4 cnf_b[4096]; };\n"
+         "cbuffer CnfA192   : register(b15, space100) { uint4 cnf_a192[4096]; };\n"
+         "cbuffer CnfA128   : register(b16, space100) { uint4 cnf_a128[4096]; };\n" + CNF_HELPERS),
+        CNF_RENODX_CBUFFER,
+        ("register(b128, space1)", "register(b10, space100)"),
+        ("register(b129, space1)", "register(b8, space100)"),
+        ("register(b130, space1)", "register(b9, space100)"),
+        ("ByteAddressBuffer vk_raw_b96  : register(t128, space1);\n", "#define vk_raw_b96 cnf_raw(cnf_b[3])\n"),
+        ("ByteAddressBuffer vk_raw_a192 : register(t129, space1);\n", ""),
+        ("ByteAddressBuffer vk_raw_a128 : register(t130, space1);\n", ""),
+        ("SamplerState _12 : register(s0, space0);", f"#define _12 cnf_sampler({CNF_SAMPLERS['_12']}u)"),
+        ("SamplerState _13 : register(s1, space0);", f"#define _13 cnf_sampler({CNF_SAMPLERS['_13']}u)"),
+        ("SamplerState _14 : register(s2, space0);", f"#define _14 cnf_sampler({CNF_SAMPLERS['_14']}u)\n" + CNF_SHARPEN),
+        ("    uint vk_sh_w = ud[2u + ud[2].z].w;\n", ""),
+        ("vk_raw_a128.Load((vk_sh_w >> 2u) & 12u)", "cnf_a128[0].x"),
+        ("vk_raw_a192.Load(1520u + (vk_sh_w & 12u))", "cnf_a192[95].x"),
+        ("uint _3207 = (vk_sh_w & 3u) << 2u;", "uint _3207 = 0u;"),
+        (scene, scene + f"    _760.xyz = cnf_sharpen(_760.xyz, {uv}, TEXCOORD.z);\n"),
+    ])
+    if has_nmb and has_dm:  # CNF samples this layer with the same sampler in every variant
+        src = cnf_replace(src, [("vk_b320.SampleLevel(_13,", "vk_b320.SampleLevel(_14,")])
+
+    views = [(2, 3 * 4, CNF_KINDS["ByteAddressBuffer"])] + cnf_cbvs([1, 2, 8, 9, 10, 15, 16])
+    views += [(0x53, slot, CNF_KINDS["SamplerState"]) for slot in CNF_SAMPLERS.values()]
+
+    def bind(m):
+        ty, table, off = m[1], m[2], int(m[3])
+        assert off % 32 == 0
+        views.append((1 if table == "a" else 2, off // 32 * 4, CNF_KINDS[ty]))
+        return f"#define vk_{table}{off} cnf_{ty}(cnf_{table}[{off // 32}].x)"
+
+    src = re.sub(r"(\w+)<float4>\s+vk_([ab])(\d+)\s*: register\(t\d+, space2\);", bind, src)
+    code = re.sub(r"//[^\n]*", "", src)
+    assert not re.search(r"ud\[|vk_sh_w|space(0|1|2|50)\b|register\([ts]", code)
+    return src, lmb_pc_fingerprint(views)
+
+
+def transform_pq_cnf(src: str):
+    """PQ 6c948c6e/76cf2130 HLSL -> CNF 2 ABI. Returns (hlsl, layout fingerprint)."""
+    src = cnf_replace(transform_pq_vodka(src), [
+        ("SamplerState _s0 : register(s0, space0);", "#define _s0 cnf_sampler(130u)"),
+        ("cbuffer UserData : register(b0, space0) { uint4 ud[3]; };\n",
+         "cbuffer CnfTableA : register(b2, space100) { uint4 cnf_a[4096]; };\n" + CNF_HELPERS),
+        CNF_RENODX_CBUFFER,
+        ("register(b128, space1)", "register(b8, space100)"),
+        ("register(b129, space1)", "register(b9, space100)"),
+        ("ByteAddressBuffer      vk_cb0  : register(t128, space1);", "#define vk_cb0 cnf_raw(cnf_a[0])"),
+        ("Texture2DArray<float4> vk_bn   : register(t0, space2);", "#define vk_bn cnf_Texture2DArray(cnf_a[1].x)"),
+        ("Texture2D<float4>      vk_src  : register(t1, space2);", "#define vk_src cnf_Texture2D(cnf_a[2].x)"),
+        ("    // Words 9 and 10 are the raw-view shifts and a zero added to rows: in that order in vodka and tequila, swapped in\n"
+         "    // Darner and Suspect Native. One of the two is always 0, so this reads either.\n"
+         "    uint4 vk_sh = ud[2u + min(ud[2].y, ud[2].z)];\n"
+         "    uint cb0_base = ((vk_sh.y | vk_sh.z) & 3u) << 2u;", "    uint cb0_base = 0u;"),
+    ])
+    code = re.sub(r"//[^\n]*", "", src)
+    assert not re.search(r"ud\[|space(0|1|2|50)\b|register\([ts]", code)
+    return src, lmb_pc_fingerprint([(2, 0, 11), (2, 4, 7), (2, 8, 2), (0x53, 130, 14)] + cnf_cbvs([2, 8, 9]))
+
+
+def transform_ui_cnf(src: str):
+    """HDR UI 886e627b/6cf64d35 HLSL -> CNF 2 ABI. Returns (hlsl, layout fingerprint)."""
+    src = cnf_replace(transform_ui_vodka(src), [
+        ("SamplerState _s0 : register(s0, space0);", "#define _s0 cnf_sampler(130u)"),
+        ("cbuffer VkCB1 : register(b128, space1)",
+         "cbuffer CnfTableA : register(b2, space100) { uint4 cnf_a[4096]; };\n" + CNF_HELPERS + "cbuffer VkCB1 : register(b8, space100)"),
+        CNF_RENODX_CBUFFER,
+        ("register(b129, space1)", "register(b9, space100)"),
+        ("Texture2DArray<float4> vk_bn  : register(t0, space2);", "#define vk_bn cnf_Texture2DArray(cnf_a[0].x)"),
+        ("Texture2D<float4>      vk_src : register(t1, space2);", "#define vk_src cnf_Texture2D(cnf_a[1].x)"),
+    ])
+    code = re.sub(r"//[^\n]*", "", src)
+    assert not re.search(r"ud\[|space(0|1|2|50)\b|register\([ts]", code)
+    return src, lmb_pc_fingerprint([(2, 0, 7), (2, 4, 2), (0x53, 130, 14)] + cnf_cbvs([2, 8, 9]))
+
+
 def compile_hlsl(hlsl_text: str, name: str) -> bytes:
     out_hlsl = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.hlsl")
     out_dxil = os.path.join(BASE, "hdr_shaders", f"{name}.pixel.dxil")
@@ -2082,6 +2225,7 @@ variants = [
 compiled = {}
 all_syms = []
 lmb_pc_layouts = []
+cnf_layouts = []
 for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
     hlsl = build_composite_variant(has_dm, has_nmb, has_mlut, has_noise)
     compiled[sym] = compile_hlsl(hlsl, fname)
@@ -2098,7 +2242,12 @@ for sym, fname, has_dm, has_nmb, has_mlut, has_noise in variants:
     compiled[sym + "LmbPc"] = compile_hlsl(pc_hlsl, fname + "_lmbpc")
     all_syms.append(sym + "LmbPc")
     lmb_pc_layouts.append((pc_print, has_dm | has_nmb << 1 | has_mlut << 2 | has_noise << 3, sym))
+    cnf_hlsl, cnf_print = transform_composite_cnf(hlsl, has_dm, has_nmb, has_mlut, has_noise)
+    compiled[sym + "Cnf"] = compile_hlsl(cnf_hlsl, fname + "_cnf")
+    all_syms.append(sym + "Cnf")
+    cnf_layouts.append((cnf_print, has_dm | has_nmb << 1 | has_mlut << 2 | has_noise << 3, sym))
 assert len({p for p, _, _ in lmb_pc_layouts}) == 12, "LMB PC layouts are not distinct"
+assert len({p for p, _, _ in cnf_layouts}) == 12, "CNF layouts are not distinct"
 
 compiled["kRenoDxPq6c94"] = compile_hlsl(PQ_6C94_HLSL, "6c948c6e56430fb7_renodx")
 compiled["kRenoDxPq6c94Uldc"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "uldc"), "6c948c6e56430fb7_renodx_uldc")
@@ -2106,13 +2255,17 @@ compiled["kRenoDxPq6c94LmbT252"] = compile_hlsl(transform_pq_abi(PQ_6C94_HLSL, "
 compiled["kRenoDxPq6c94Vodka"] = compile_hlsl(transform_pq_vodka(PQ_6C94_HLSL), "6c948c6e56430fb7_renodx_vodka")
 pc_hlsl, pc_pq_print = transform_pq_lmb_pc(PQ_6C94_HLSL)
 compiled["kRenoDxPq6c94LmbPc"] = compile_hlsl(pc_hlsl, "6c948c6e56430fb7_renodx_lmbpc")
+cnf_hlsl, cnf_pq_print = transform_pq_cnf(PQ_6C94_HLSL)
+compiled["kRenoDxPq6c94Cnf"] = compile_hlsl(cnf_hlsl, "6c948c6e56430fb7_renodx_cnf")
 compiled["kRenoDxUi886e"] = compile_hlsl(UI_886E_HLSL, "886e627be0526323_renodx")
 compiled["kRenoDxUi886eUldc"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "uldc"), "886e627be0526323_renodx_uldc")
 compiled["kRenoDxUi886eLmbT252"] = compile_hlsl(transform_ui_abi(UI_886E_HLSL, "lmb_t252"), "886e627be0526323_renodx_lmbt252")
 compiled["kRenoDxUi886eVodka"] = compile_hlsl(transform_ui_vodka(UI_886E_HLSL), "886e627be0526323_renodx_vodka")
+cnf_hlsl, cnf_ui_print = transform_ui_cnf(UI_886E_HLSL)
+compiled["kRenoDxUi886eCnf"] = compile_hlsl(cnf_hlsl, "886e627be0526323_renodx_cnf")
 all_syms.extend([
-    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252", "kRenoDxPq6c94Vodka", "kRenoDxPq6c94LmbPc",
-    "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252", "kRenoDxUi886eVodka",
+    "kRenoDxPq6c94", "kRenoDxPq6c94Uldc", "kRenoDxPq6c94LmbT252", "kRenoDxPq6c94Vodka", "kRenoDxPq6c94LmbPc", "kRenoDxPq6c94Cnf",
+    "kRenoDxUi886e", "kRenoDxUi886eUldc", "kRenoDxUi886eLmbT252", "kRenoDxUi886eVodka", "kRenoDxUi886eCnf",
 ])
 
 orig_7c64_size, h_7c64 = load_shader_metadata(ORIG_7C64_DXIL, "kOrig7c64Size", "kOrig7c64Hash")
@@ -2152,6 +2305,12 @@ with open(OUT_HDR, "w", encoding="utf-8") as f:
     for pc_print, flags, sym in lmb_pc_layouts:
         f.write(f"    {{0x{pc_print:016X}ULL, {flags}u}}, // {sym}\n")
     f.write(f"}};\nstatic constexpr uint64_t kLmbPcPqLayout = 0x{pc_pq_print:016X}ULL;\n\n")
+    f.write("// CNF 2: fingerprint of each program's constants, views and samplers, computed the same way; see transform_composite_cnf()\n")
+    f.write("static constexpr LmbPcLayout kCnfCompositeLayouts[12] = {\n")
+    for cnf_print, flags, sym in cnf_layouts:
+        f.write(f"    {{0x{cnf_print:016X}ULL, {flags}u}}, // {sym}\n")
+    f.write(f"}};\nstatic constexpr uint64_t kCnfPqLayout = 0x{cnf_pq_print:016X}ULL;\n")
+    f.write(f"static constexpr uint64_t kCnfUiLayout = 0x{cnf_ui_print:016X}ULL;\n\n")
     f.write("struct KnownPqShader {\n")
     f.write("    uint32_t size;\n")
     f.write("    uint64_t hash;\n")

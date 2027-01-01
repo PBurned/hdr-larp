@@ -12,7 +12,7 @@ kinds of pixel shader, and swaps in its own versions:
 |---|---|---|
 | Composite (12 variants) | see [Reference](#reference) | pre-UI tone mapping |
 | PQ output | `6c948c6e56430fb7`, `76cf21306691cd0c` | final HDR10 encode |
-| HDR UI | `886e627be0526323`, `6cf64d35bc433830` | UI brightness (LMB 0.9, native tequila and Darner use their own 2-plane compositors, hooked separately) |
+| HDR UI | `886e627be0526323`, `6cf64d35bc433830` | UI brightness (LMB 0.9, native tequila, Darner and CNF 2 use their own 2-plane compositors, hooked separately) |
 
 The *maths* in these programs is the same across forks. What changes is the **binding ABI**: which registers, spaces, root
 parameters or heap IDs supply the same textures and constants. So a fix is normally: identify the new ABI, retarget the existing
@@ -38,9 +38,15 @@ host's if it already has one.
 | VodkaPromoted 3 | vodka 0.8+; tequila PQ/UI | `b128..b130`, raw `t128..t130`, `space1` | `t0..tN space2` |
 | TequilaPromoted 4 | tequila 0.8.1 composites | as Vodka | as Vodka plus the B+160 vignette LUT at `t6`, so later registers are +1 |
 | LmbPc 5 | LMB 0.9+ | root CBVs `b0`, `b1`, `b3` | heap IDs in `b4`/`b5`; NMB uses static `t0..t20 space4` |
+| Cnf 6 | CNF 2 | root CBVs in `space100`: composite `b10`, `b8`, `b9`, `b15`, `b16`; PQ and UI `b8`, `b9` | heap IDs in `b2` (row = table offset / 32, `.x`), composite `A+672` in `b1`; samplers at heap slots 130/135/142 |
 
 Tables are named by byte offset: `A+672`, `B+1344`. These offsets are the stable identity of each input across forks, so describe
 every new layout in terms of them.
+
+CNF 2's root signature already takes 64 DWORDs, so nothing can be appended. Its replacements read their settings from `b13, space100`,
+a root CBV that none of the replaced programs use (only a ped decal does). The add-on binds it at each draw, issues the draw itself and then
+restores the host's value (`borrows_cbv`). Check that `b13` is still unused when CNF changes. CNF also sharpens the scene colour inside the
+composites (`b10` row 85); `CNF_SHARPEN` in the generator reproduces it.
 
 ### Host interface compositors
 
@@ -48,9 +54,14 @@ Where the host keeps the interface in a plane of its own, the title's UI program
 **HDR UI Hook: Loaded** and UI Brightness does nothing. The host's compositor is then steered through its root constants, not replaced:
 
 - larp/LMB `planes.rs`: SM5, up to 8 constants, found by its PQ constants (`matches_larp_planes_ps`).
+- CNF 2's present pass (`kShaderCnfPlanes`): SM6, 22 constants at `b0` and one table of `t0..t3`. Found by that root signature and the `ISG1`/`OSG1`
+  hashes, in two forms (the one for frame generation has a second render target). Word 16 is the number of planes, 17 and 18 say that the picture and the
+  interface are SDR, 19 is the white in nits for both. UI Brightness replaces word 19 only when the interface alone is SDR. The pipeline is bound through the
+  command list's `Reset`, not `SetPipelineState`. In game, CNF never creates the title's UI program here, so the overlay has no HDR UI line without this hook.
 - native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila up to 0.8.2-rc4), 23 (tequila 0.8.2-rc5 to 1.0.0) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
   whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). From tequila 1.0.0 on, its RenoDX HDR (bit 64) uses `shines` for the interface too; before that it left the word at 0. A new version logs a warning with its size and hash; check the
   constant order in `screen.rs` before adding it.
+  A program with fewer than 19 constants is ignored (CNF 2's downscaler has the same signature and 16).
   An unknown hash with 19 or more constants uses a fallback: `recognize_tequila_words` checks each draw's constants and UI Brightness is applied only if
   they pass. Tequila (21 or more) is known by word 15, always 203; Darner by word 15 at 0 and a tint (words 16 to 18) that keeps grey's BT.2020 luminance.
   Both need plausible sizes and nits and no unknown flags. The overlay shows `[Fallback: Tequila]` or `[Fallback: Darner]` and a note, or that it was
@@ -170,7 +181,11 @@ Compiling proves very little. Before asking anyone to start the game:
    add-on loaded, and compare `GetCachedBlob` output to confirm the replacement is used.
 4. **Regression:** rerun the previously supported forks' shaders with the new build.
 
-The probe doesn't draw anything, so say plainly that image quality is untested until someone checks in game.
+The probe can also draw: render each extracted shader and its replacement with the same random textures and constants, and compare the
+pixels with the `Off (Vanilla)` settings. They should match to float precision. The one known exception on every fork is the title's procedural
+film grain after tone mapping (noise and MLUT variants, on when `B+1344` byte 144 is not 0), which the shared HLSL doesn't implement.
+
+Random inputs say nothing about the real picture, so say plainly that image quality is untested until someone checks in game.
 
 ### 8. Finish
 
