@@ -408,16 +408,20 @@ constexpr TequilaScreenEntry kKnownTequilaScreens[] = {
     {13048u, 0xB7084A701A0BDD5DULL, 21u}, // Tequila 0.8.0 to 0.8.2-rc3
     {13860u, 0x47496AB04F1487BDULL, 21u}, // Tequila 0.8.2-rc4
     {13976u, 0xB01E0C7F93D0F2E6ULL, 23u}, // Tequila 0.8.2-rc5 to 0.8.3-rc2 (the radar's extent appended)
-    {23060u, 0x428FEA4E63F0C714ULL, 23u}, // Tequila 1.0.0 (RenoDX.4; the same constants)
+    {23060u, 0x428FEA4E63F0C714ULL, 23u}, // Tequila 1.0.0 to 1.1.0 (RenoDX.4; the same constants)
+    {24676u, 0xE77C5E692B1B28C9ULL, 23u}, // Tequila 1.2.0-rc1 to 2.0.0-rc1 (the same constants; `shines` is negative for linear blending)
     {9432u,  0x7FC3E8DBC7DFCE96ULL, 19u}, // Darner v2026.12.25.01 to v2026.12.28.01
 };
 constexpr uint64_t kTequilaScreenIsg1Hash = 0xBC2963B832ED7E9FULL; // SV_Position alone
+constexpr uint64_t kTequilaScreenEdgesIsg1Hash = 0x7D01B9B0013DE282ULL; // SV_Position, EDGES float2 (since Tequila 1.2.0-rc1)
 constexpr uint64_t kTequilaScreenOsg1Hash = 0x55E011B9D35F6FBBULL; // SV_Target float4
 
 // Words of that pass's root constants, and the bits of `what`
 constexpr uint32_t kTqWordWhat   = 2u;
 constexpr uint32_t kTqWordWhite  = 3u;  // nits of the interface's white (blended as PQ codes); 0: an SDR window
-constexpr uint32_t kTqWordShines = 16u; // the same where the interface is laid over the picture as light (Tequila alone; Darner's tint is here)
+// The same where the interface is laid over the picture as light (Tequila alone; Darner's tint is here). Since 1.2.0-rc1 the sign selects the
+// blend mode (negative: linear coverage) and the magnitude is the nits.
+constexpr uint32_t kTqWordShines = 16u;
 constexpr uint32_t kTqWordOrdinary = 15u; // always 203 in Tequila
 constexpr uint32_t kTqWordsWithLight = 21u;
 constexpr uint32_t kDarnerWords      = 19u;
@@ -449,7 +453,8 @@ bool matches_cnf_planes_ps(const void *code, size_t code_size) {
 enum class TqMatch { No, Known, Fallback };
 
 TqMatch match_tequila_screen_ps(const void *code, size_t code_size, uint32_t layout_words) {
-    if (!matches_ps_dxbc_signature(code, code_size, 6000u, 131072u, kTequilaScreenIsg1Hash, kTequilaScreenOsg1Hash)) return TqMatch::No;
+    if (!matches_ps_dxbc_signature(code, code_size, 6000u, 131072u, kTequilaScreenIsg1Hash, kTequilaScreenOsg1Hash) &&
+        !matches_ps_dxbc_signature(code, code_size, 6000u, 131072u, kTequilaScreenEdgesIsg1Hash, kTequilaScreenOsg1Hash)) return TqMatch::No;
     const uint64_t h = fnv1a64(code, code_size);
     for (const auto &entry : kKnownTequilaScreens) {
         if (code_size == entry.size && h == entry.hash && layout_words == entry.word_count) return TqMatch::Known;
@@ -464,7 +469,7 @@ TqMatch match_tequila_screen_ps(const void *code, size_t code_size, uint32_t lay
     return TqMatch::Fallback;
 }
 
-// Whose constants those of an unknown version are: as Tequila has had them from 0.8.0 to 1.0.0, or Darner since v2026.12.25.01.
+// Whose constants those of an unknown version are: as Tequila has had them from 0.8.0 to 2.0.0-rc1, or Darner since v2026.12.25.01.
 // kTqFallbackRejected: neither's.
 TqFallback recognize_tequila_words(const uint32_t *words, uint32_t count) {
     const auto value = [words](uint32_t i) {
@@ -487,8 +492,9 @@ TqFallback recognize_tequila_words(const uint32_t *words, uint32_t count) {
 
     const uint32_t what = words[kTqWordWhat];
     if (count >= kTqWordsWithLight && within(kTqWordOrdinary, 203.0f, 203.0f)) { // fixed in Tequila's source
-        if ((what & ~kTqKnownBits) != 0u || !within(20u, 1.0f, 10000.0f) || !nits_or_none(kTqWordShines)) return kTqFallbackRejected; // (20: the screen's peak)
-        if ((what & kTqInLight) != 0u && !within(kTqWordShines, 40.0f, 2000.0f)) return kTqFallbackRejected;
+        const bool shines_ok = within(kTqWordShines, 40.0f, 2000.0f) || within(kTqWordShines, -2000.0f, -40.0f);
+        if ((what & ~kTqKnownBits) != 0u || !within(20u, 1.0f, 10000.0f)) return kTqFallbackRejected; // (20: the screen's peak)
+        if (!shines_ok && ((what & kTqInLight) != 0u || value(kTqWordShines) != 0.0f)) return kTqFallbackRejected;
         return kTqFallbackTequila;
     }
     // Darner: that word is nought, and its tint leaves the luminance of grey as it is (by BT.2020's weights on a screen in HDR).
@@ -3215,8 +3221,15 @@ void on_push_constants(reshade::api::command_list *cmd_list, reshade::api::shade
         g_planes_ui_draw_count.fetch_add(1, std::memory_order_relaxed);
         const RenoDXShaderData data = read_shader_data_lockfree();
         if (data.flags > 0.5f && data.ui_nits > 0.5f) {
+            float ui_nits = data.ui_nits;
+            if (word == kTqWordShines) {
+                // Keep the host's blend mode (linear coverage if negative)
+                float shines = 0.0f;
+                std::memcpy(&shines, &words[kTqWordShines], sizeof(shines));
+                ui_nits = std::copysign(ui_nits, shines);
+            }
             tl_in_planes_override = true;
-            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param, word, 1u, &data.ui_nits);
+            cmd_list->push_constants(reshade::api::shader_stage::pixel, layout, layout_param, word, 1u, &ui_nits);
             tl_in_planes_override = false;
         }
         return;

@@ -58,8 +58,8 @@ Where the host keeps the interface in a plane of its own, the title's UI program
   hashes, in two forms (the one for frame generation has a second render target). Word 16 is the number of planes, 17 and 18 say that the picture and the
   interface are SDR, 19 is the white in nits for both. UI Brightness replaces word 19 only when the interface alone is SDR. The pipeline is bound through the
   command list's `Reset`, not `SetPipelineState`. In game, CNF never creates the title's UI program here, so the overlay has no HDR UI line without this hook.
-- native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila up to 0.8.2-rc4), 23 (tequila 0.8.2-rc5 to 1.0.0) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
-  whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). From tequila 1.0.0 on, its RenoDX HDR (bit 64) uses `shines` for the interface too; before that it left the word at 0. A new version logs a warning with its size and hash; check the
+- native tequila and Darner `screen.hlsl` (`texel`): SM6.6, 21 (tequila up to 0.8.2-rc4), 23 (tequila 0.8.2-rc5 to 2.0.0-rc1) or 19 (Darner) constants at `b0`, found by exact hash (`kKnownTequilaScreens`). `what` (word 2) says
+  whether the interface's white is `white` (word 3) or `shines` (word 16, tequila only). From tequila 1.0.0 on, its RenoDX HDR (bit 64) uses `shines` for the interface too; before that it left the word at 0. Since 1.2.0-rc1 a negative `shines` selects linear blending, so UI Brightness must keep its sign, and the pixel shader takes an `EDGES` input, which gives it a second `ISG1` hash (`kTequilaScreenEdgesIsg1Hash`). If the signature changes again, neither the hash list nor the fallback matches and nothing is logged. A new version logs a warning with its size and hash; check the
   constant order in `screen.rs` before adding it.
   A program with fewer than 19 constants is ignored (CNF 2's downscaler has the same signature and 16).
   An unknown hash with 19 or more constants uses a fallback: `recognize_tequila_words` checks each draw's constants and UI Brightness is applied only if
